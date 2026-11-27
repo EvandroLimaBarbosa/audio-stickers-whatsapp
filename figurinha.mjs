@@ -7,12 +7,21 @@ const run = promisify(execFile);
 const MAX_DURATION = 5;
 const seconds = new Intl.NumberFormat('pt-BR', { maximumFractionDigits: 3 });
 const imageExtensions = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff', '.avif']);
+const cropAnchors = new Map([
+  ['centro', [0.5, 0.5]],
+  ['esquerda', [0, 0.5]],
+  ['direita', [1, 0.5]],
+  ['topo', [0.5, 0]],
+  ['baixo', [0.5, 1]],
+]);
 const help = `Uso: node figurinha.mjs "video.mp4" [opções]
      node figurinha.mjs "foto.jpg" --audio "fala.mp3" [opções]
 
   --inicio SEGUNDOS   Início do vídeo ou, com uma foto, do áudio (padrão: 0)
   --duracao SEGUNDOS  Duração de 0,5 a ${MAX_DURATION} segundos (padrão: ${MAX_DURATION})
   --audio ARQUIVO     Som para a foto ou substituto do áudio do vídeo
+  --formato MODO      quadrado (recortado, padrão) ou normal (proporção original)
+  --alinhar POSIÇÃO   centro (padrão), esquerda, direita, topo, baixo ou 0 a 100
   --enviar            Envia a figurinha com som para a sua própria conversa
   --ajuda             Mostra esta ajuda`;
 
@@ -48,6 +57,28 @@ async function openAnimation(path, extension) {
   return pages > 1 ? image : null;
 }
 
+function getFramingFilters(format, alignment) {
+  if (format === 'normal') {
+    if (alignment !== undefined) throw new Error('--alinhar só funciona com o formato quadrado.');
+    return ['scale=512:512:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1'];
+  }
+
+  const anchor = (alignment ?? 'centro').trim().toLowerCase();
+  const percent = Number(anchor.replace(/%$/, '').replace(',', '.'));
+  const position = cropAnchors.get(anchor) ?? (
+    /^\d+(?:[.,]\d+)?%?$/.test(anchor) && percent <= 100 ? [percent / 100, percent / 100] : null
+  );
+  if (!position) throw new Error('--alinhar deve ser centro, esquerda, direita, topo, baixo ou um número de 0 a 100.');
+
+  const [x, y] = position;
+  // Account for non-square input pixels so the cut is square on display.
+  return [
+    `crop=w='max(1,min(iw,ih/sar))':h='max(1,min(ih,iw*sar))':x=(iw-ow)*${x}:y=(ih-oh)*${y}:exact=1`,
+    'scale=512:512',
+    'setsar=1',
+  ];
+}
+
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
@@ -55,6 +86,8 @@ async function main() {
       inicio: { type: 'string', default: '0' },
       duracao: { type: 'string', default: String(MAX_DURATION) },
       audio: { type: 'string' },
+      formato: { type: 'string', default: 'quadrado' },
+      alinhar: { type: 'string' },
       enviar: { type: 'boolean' },
       ajuda: { type: 'boolean', short: 'h' },
     },
@@ -64,6 +97,10 @@ async function main() {
     return;
   }
   if (positionals.length !== 1) throw new Error('Informe um vídeo ou uma imagem. Use --ajuda para ver as opções.');
+  if (values.formato !== 'quadrado' && values.formato !== 'normal') {
+    throw new Error('--formato deve ser quadrado ou normal.');
+  }
+  const framingFilters = getFramingFilters(values.formato, values.alinhar);
 
   const start = Number(values.inicio.replace(',', '.'));
   const length = Number(values.duracao.replace(',', '.'));
@@ -105,8 +142,7 @@ async function main() {
   const audioInput = audioPath ? ['-ss', String(isImage ? start : 0), '-i', audioPath] : [];
   const filters = [
     ...(isImage && !animation ? ['trim=end_frame=1', `tpad=stop_mode=clone:stop_duration=${duration}`] : []),
-    'fps=20', 'scale=512:512:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1',
-    'pad=512:512:(ow-iw)/2:(oh-ih)/2',
+    'fps=20', ...framingFilters,
   ];
   const outputRoot = resolve('saida');
   await mkdir(outputRoot, { recursive: true });
